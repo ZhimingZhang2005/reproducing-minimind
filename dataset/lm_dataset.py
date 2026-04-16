@@ -8,6 +8,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
+        super().__init__()
         self.tokenizer = tokenizer
         self.examples = load_dataset('json', data_files=data_path, split='train')
         self.max_length = max_length
