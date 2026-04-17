@@ -12,6 +12,7 @@ class MiniMindConfig(PretrainedConfig):
         self.layers = layers
         self.dropout = kwarg.get("dropput", 0.8)
         self.num_head_atten = kwarg.get("num_head_atten", 8)
+        self.head_dim = kwarg.get("head_dim", self.emb_dim // self.num_head_atten)
         self.num_head_kv = kwarg.get("num_head_kv", 4)
         self.vocab_size = kwarg.get("vocab_size", 6400)
         self.act = kwarg.get("act", "silu")
@@ -43,5 +44,49 @@ def add_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     k_emb = ((k * cos.unsqueeze(unsqueeze_dim)) + (half_rotate(k) * sin.unsqueeze(unsqueeze_dim))).type_as(k)
     return q_emb, k_emb
 
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    bs, slen, num_key_value_heads, head_dim = x.shape
+    if n_rep == 1: return x
+    return (x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
+class Attention(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        super.__init__()
+        self.is_causal = True
+        self.emb_dim = config.emb_dim
+        self.num_head = config.num_head_atten
+        self.num_head_kv = config.num_head_kv
+        self.n_rep = self.num_head // self.num_head_kv
+        self.head_dim = config.head_dim
+        self.proj_q = nn.Linear(self.emb_dim, self.num_head * self.head_dim, bias=False)
+        self.proj_k = nn.Linear(self.emb_dim, self.num_head_kv * self.head_dim, bias=False)
+        self.proj_v = nn.Linear(self.emb_dim, self.num_head_kv * self.head_dim, bias=False)
+        self.proj_o = nn.Linear(self.num_head * self.head_dim, self.emb_dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_eps)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.dropout = config.dropout
+
+    def forward(self, x, positional_embeddings, past_kv=None, use_cache=False, attention_mask=False):
+        bsz, seq_len, _ = x.shape
+        q, k, v = self.proj_q(x), self.proj_k(x), self.proj_v(x)
+        q = q.view(bsz, seq_len, self.num_head, self.head_dim)
+        k = k.view(bsz, seq_len, self.num_head_kv, self.head_dim)
+        v = v.view(bsz, seq_len, self.num_head_kv, self.head_dim)
+        q, k = self.q_norm(q), self.k_norm(k)
+        cos, sin = positional_embeddings
+        q, k = add_rotary_pos_emb(q, k, cos, sin)
+        if past_kv is not None:
+            k = torch.cat([past_kv[0], k], dim=1)
+            v = torch.cat([past_kv[1], v], dim=1)
+        past_kv = (k, v) if use_cache else None
+        q, k, v = (q.transpose(1, 2), repeat_kv(k, self.n_rep).transpose(1, 2), repeat_kv(v, self.n_rep).transpose(1, 2))
+        scores = (q @ k.transpose(-1, -2)) / math.sqrt(self.emb_dim)
+        if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
+        if attention_mask is not None: scores += (1.0 - attention_mask.unsqueeze(1).unsqueeze(2)) * -1e9
+        output = self.attn_dropout(F.softmax(scores.float(), dim=-1).type_as(q)) @ v
+        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
+        output = self.resid_dropout(self.proj_o(output))
+        return output, past_kv
+    
 
 
