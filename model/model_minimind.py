@@ -88,5 +88,21 @@ class Attention(nn.Module):
         output = self.resid_dropout(self.proj_o(output))
         return output, past_kv
     
+class FeedForward(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        super.__init__()
+        self.intermediate_size = config.intermediate_size
+        self.emb_dim = config.emb_dim
+        self.gate_proj = nn.Linear(self.emb_dim, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(self.emb_dim, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.emb_dim,bias=False)
+        self.act_fn = ACT2FN[config.act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    
+
+
+    
 
 
