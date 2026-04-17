@@ -17,6 +17,7 @@ class MiniMindConfig(PretrainedConfig):
         self.vocab_size = kwarg.get("vocab_size", 6400)
         self.act = kwarg.get("act", "silu")
         self.intermediate_size = kwarg.get("imtermediate_size", math.ceil(self.emb_dim * math.pi / 64) * 64)
+        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
         self.rms_eps = kwarg.get("rms_eps", 1e-6)
 
 class RMSNorm(nn.Module):
@@ -102,7 +103,44 @@ class FeedForward(nn.Module):
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
     
 
+class MiniMindBlock(nn.Module):
+    def __init__(self, layer_id, config: MiniMindConfig):
+        super.__init__()
+        self.atten = Attention(config)
+        self.pre_norm = RMSNorm(config.emb_dim, eps=config.rms_eps)
+        self.post_norm = RMSNorm(config.emb_dim, eps=config.rms_eps)
+        self.mlp = FeedForward(config)
 
+    def forward(self, x, positional_embeddings, past_kv, use_cache, attention_mask):
+        residual = x
+        output, present_kv = self.atten(self.pre_norm(x), positional_embeddings, past_kv, use_cache, attention_mask)
+        output += x
+        output += self.mlp(self.post_norm(output))
+        return output, present_kv
     
+class MiniMindModel(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        self.vocab_size, self.emb_dim = config.vocab_size, config.emb_dim
+        self.layers = config.layers
+        self.embedding = nn.Embedding(self.vocab_size, self.emb_dim)
+        self.norm = RMSNorm(self.emb_dim, config.rms_eps)
+        self.dropout = nn.Dropout(config.dropout)
+        self.layers = nn.ModuleList([MiniMindBlock(i, config) for i in range(self.layers)])
+        freqs_cos, freqs_sin = precomput_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings)
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
+    def forward(self, input_ids, attention_mask=None, past_kvs=None, use_cache=False):
+        bsz, seq_len, _ = input_ids.shape
+        hidden_state = self.dropout(self.embedding(input_ids))
+        positional_embeddings = (self.freqs_cos[:seq_len], self.freqs_sin[:seq_len])
+        presents = []
+        for layer, past_kv in zip(self.layers, past_kvs):
+            hidden_state, present = layer(hidden_state, positional_embeddings, past_kv, use_cache, attention_mask)
+            presents.append(present)
+        
+        hidden_state =self.norm(hidden_state)
+        return hidden_state, presents
+
 
 
